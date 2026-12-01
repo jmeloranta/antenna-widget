@@ -375,7 +375,7 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   gtk_widget_set_margin_bottom(vbox, 8);
   gtk_widget_set_margin_start(vbox, 8);
   gtk_widget_set_margin_end(vbox, 8);
-  const char *titles[] = {"Bus Link:", "Band:", "Antenna:", "Stack match:"};
+  const char *titles[] = {"ShackLAN:", "Band:", "Antenna:", "Stack match:"};
   GtkWidget **labels[] = {&lbl_link, &lbl_band, &lbl_ant, &lbl_sm};
   for (int i = 0; i < 4; i++) {
     GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
