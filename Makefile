@@ -3,14 +3,18 @@ CFLAGS  := -O2 -Wall -Wextra -std=gnu2x $(shell pkg-config --cflags gtk4)
 LDFLAGS := $(shell pkg-config --libs gtk4)
 
 TARGET  := ant
-SRC     := ant.c
+SRCS    := ant.c protocol.c
+OBJS    := $(SRCS:.c=.o)
 
 .PHONY: all clean
 
 all: $(TARGET)
 
-$(TARGET): $(SRC)
-	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+$(TARGET): $(OBJS)
+	$(CC) $(OBJS) -o $@ $(LDFLAGS)
+
+%.o: %.c protocol.h
+	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(TARGET) *~
+	rm -f $(TARGET) $(OBJS) *~

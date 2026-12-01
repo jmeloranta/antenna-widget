@@ -1,8 +1,9 @@
 /*
  * Bandmaster V & 160m Preamp Controller (GTK4)
- * Updated for ShackLAN Serial Protocol v13
+ * Integrated with ShackLAN Protocol Engine (protocol.h / protocol.c)
  */
 
+#include "protocol.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <glib-unix.h>
@@ -13,37 +14,19 @@
 #include <termios.h>
 #include <unistd.h>
 
-#define MAX_ANTENNAS 12
-#define BM5_ADDR     0x29  // Base $28 + Unit offset 1 (auto-updated from incoming $C4)
-
 // Serial devices
 #define DEVICE_BM5   "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_B003ISA1-if00-port0"
 #define DEVICE_RELAY "/dev/serial/by-id/usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_6e05ad07c81cf111b936c8e40f0f12f8-if00-port0"
 
-// Fallback names until BM5 responds to $4D (cmdGetAntennaName)
-static char antenna_names[MAX_ANTENNAS][16] = {
-    "6m beam", "WARC beam", "20-15-10 stack", "40m beam",
-    "No antenna", "BOG NE", "BOG SW", "BOG NW",
-    "BOG SE", "No antenna", "No antenna", "No antenna"
-};
-
-struct packet {
-    unsigned int cmd;
-    unsigned int dst;
-    unsigned int src;
-    unsigned int channel;
-    char data[256];
-};
-
 // Global state
-static int fd_bm5 = -1;
 static int fd_relay = -1;
-static unsigned int bm5_unit_addr = BM5_ADDR;
 static int tx_on = 0;
 static int band_data = 0;
 static int preamp_state = 0;
 static gboolean initial_bog_set = FALSE;
-static gint64 last_rx_time_us = 0;
+static gboolean simple_table_loaded = FALSE;
+static gboolean labels_seeded = FALSE;
+static guint bm5_io_watch_id = 0;
 
 // GTK Widgets
 static GtkWidget *lbl_band;
@@ -53,8 +36,7 @@ static GtkWidget *lbl_link;
 static GtkWidget *btn_preamp;
 static GtkWidget *btn_bog[4];
 
-static void setup_tty(int fd, speed_t baud) {
-
+static void setup_relay_tty(int fd, speed_t baud) {
   struct termios param;
 
   if (tcgetattr(fd, &param) < 0) {
@@ -74,23 +56,14 @@ static void setup_tty(int fd, speed_t baud) {
   }
 }
 
-static void send_bm5_raw(const char *cmd) {
-
-  if (fd_bm5 < 0) return;
-  if (write(fd_bm5, cmd, strlen(cmd)) < 0) {
-    perror("Failed writing to BM5");
-  }
-}
-
 static void set_preamp_state(int state) {
-
   if (fd_relay < 0) {
-    fd_relay = open(DEVICE_RELAY, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    fd_relay = open(DEVICE_RELAY, O_RDWR | O_NOCTTY);
     if (fd_relay < 0) {
       perror("Can't open USB relay device");
       exit(EXIT_FAILURE);
     }
-    setup_tty(fd_relay, B9600);
+    setup_relay_tty(fd_relay, B9600);
   }
   preamp_state = state ? 1 : 0;
   gtk_button_set_label(GTK_BUTTON(btn_preamp), preamp_state ? "ON" : "OFF");
@@ -101,30 +74,39 @@ static void set_preamp_state(int state) {
 }
 
 static void on_preamp_clicked(GtkWidget *w, gpointer d) {
-
   (void)w;
   (void)d;
   set_preamp_state(!preamp_state);
 }
 
 static void update_bog_buttons_sensitivity(void) {
-
   gboolean allowed = (band_data >= 60 && !tx_on);
   for (int i = 0; i < 4; i++) {
     gtk_widget_set_sensitive(btn_bog[i], allowed);
   }
 }
 
-static void select_bog(int slot, const char *name) {
-
+static void select_bog(uint8_t slot, const char *name) {
   if (band_data < 60 || tx_on) return;
-  
-  char cmd[64];
-  snprintf(cmd, sizeof(cmd), "[R%02XT09H%02X%02X%02X%02X0402030203020301]\r",
-	   bm5_unit_addr, slot, slot, slot, slot);
-  
+
+  // Fallback 12-band table: Bands 1-4 (160m..60m) use selected BOG slot
+  uint8_t table[SL_MAX_BANDS + 1] = {
+    0x00,
+    slot, slot, slot, slot,
+    0x04, 0x02, 0x03, 0x02, 0x03, 0x02, 0x03, 0x01
+  };
+
+  // Preserve live EEPROM assignments for bands 5..12 (40m..6m) if loaded
+  if (simple_table_loaded) {
+    for (int b = 5; b <= SL_MAX_BANDS; b++) {
+      if (sl_state.simple_table[b] != 0) {
+        table[b] = sl_state.simple_table[b];
+      }
+    }
+  }
+
   printf("%s selected (Slot %02X)\n", name, slot);
-  send_bm5_raw(cmd);
+  sl_write_simple_table(table);
 }
 
 static void on_bog_ne(GtkWidget *w, gpointer d) { (void)w; (void)d; select_bog(0x06, "BOG NE"); }
@@ -132,221 +114,259 @@ static void on_bog_sw(GtkWidget *w, gpointer d) { (void)w; (void)d; select_bog(0
 static void on_bog_nw(GtkWidget *w, gpointer d) { (void)w; (void)d; select_bog(0x08, "BOG NW"); }
 static void on_bog_se(GtkWidget *w, gpointer d) { (void)w; (void)d; select_bog(0x09, "BOG SE"); }
 
-// Decode ShackLAN v13 Band Code ($01..$0C) to meters
-static int decode_band_code(unsigned int code) {
+// Decode ShackLAN v13 Band Code (1..12) to meters
+static int decode_band_code(int code) {
   switch (code) {
-  case 0x01: return 160;
-  case 0x02: return 80;
-  case 0x03: return 75;
-  case 0x04: return 60;
-  case 0x05: return 40;
-  case 0x06: return 30;
-  case 0x07: return 20;
-  case 0x08: return 17;
-  case 0x09: return 15;
-  case 0x0A: return 12;
-  case 0x0B: return 10;
-  case 0x0C: return 6;
-  default:   return 0;
+  case 1:  return 160;
+  case 2:  return 80;
+  case 3:  return 75;
+  case 4:  return 60;
+  case 5:  return 40;
+  case 6:  return 30;
+  case 7:  return 20;
+  case 8:  return 17;
+  case 9:  return 15;
+  case 10: return 12;
+  case 11: return 10;
+  case 12: return 6;
+  default: return 0;
   }
 }
 
-// Decode ShackLAN v13 $45 StackMatch Bitmask
-static void format_stack_match(unsigned int mask, char *out, size_t out_sz) {
+// Decode ShackLAN v13 $45 StackMatch Bitmask using protocol.h constants
+static void format_stack_match(uint8_t mask, char *out, size_t out_sz) {
+  const char *base = "Unknown";
 
-  if (mask & 0x10) {
-    snprintf(out, out_sz, "Phase");
-    return;
+  if (mask & SL_SM_AUX) {
+    base = "AUX";
+  } else {
+    switch (mask & SL_SM_ALL_3) {
+    case 0x00:          base = "No antenna"; break;
+    case SL_SM_TOP:     base = "Top antenna"; break;
+    case SL_SM_MID:     base = "Mid antenna"; break;
+    case SL_SM_TOPMID:  base = "Top+mid antennas"; break;
+    case SL_SM_BOT:     base = "Bottom antenna"; break;
+    case SL_SM_TOPBOT:  base = "Top+bot antennas"; break;
+    case SL_SM_MIDBOT:  base = "Mid+bot antennas"; break;
+    case SL_SM_ALL_3:   base = "All antennas"; break;
+    }
   }
-  if (mask & 0x08) {
-    snprintf(out, out_sz, "AUX");
-    return;
-  }
-  unsigned int ant_bits = mask & 0x07;
-  switch (ant_bits) {
-  case 0x00: snprintf(out, out_sz, "No antenna"); break;
-  case 0x01: snprintf(out, out_sz, "Top antenna"); break;
-  case 0x02: snprintf(out, out_sz, "Mid antenna"); break;
-  case 0x03: snprintf(out, out_sz, "Top+mid antennas"); break;
-  case 0x04: snprintf(out, out_sz, "Bottom antenna"); break;
-  case 0x05: snprintf(out, out_sz, "Top+bot antennas"); break;
-  case 0x06: snprintf(out, out_sz, "Mid+bot antennas"); break;
-  case 0x07: snprintf(out, out_sz, "All antennas"); break;
-  default:   snprintf(out, out_sz, "Unknown (0x%02X)", mask); break;
+
+  if (mask & SL_SM_PHASE) {
+    snprintf(out, out_sz, "%s + Phase", base);
+  } else {
+    snprintf(out, out_sz, "%s", base);
   }
 }
 
-static int parse_packet(const char *str, struct packet *pkt) {
-
-  memset(pkt, 0, sizeof(*pkt));
-  if (sscanf(str, "[T%2xR%2x%2xH%2xM%255[^]]",
-	     &pkt->cmd, &pkt->dst, &pkt->src, &pkt->channel, pkt->data) != 5) {
-    return -1;
+static int mask_to_slot_index(uint16_t mask) {
+  for (int i = 0; i < SL_MAX_ANTENNAS; i++) {
+    if (mask & (1U << i)) return i;
   }
-  return 0;
+  return -1;
 }
 
-static void process_packet(const struct packet *pkt) {
+static gboolean bog_ne_already_configured(void) {
+  for (int b = 1; b <= 4; b++) {
+    if (sl_state.simple_table[b] != 0x06) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
 
+static void refresh_ui_from_state(void) {
   char markup[256];
   static int last_band_data = -1;
-  
-  switch (pkt->cmd) {
-  case 0xC4: { // msgBM5Status: [Slot 1..12][Auto 1/0][6B Info][RelayHi][RelayLo]
-    bm5_unit_addr = pkt->src; // Track exact BM5 unit address automatically
-    unsigned int slot = 0, auto_mode = 0, relay = 0;
-    if (sscanf(pkt->data, "%2x%2x%*12c%4x", &slot, &auto_mode, &relay) == 3 &&
-	slot >= 1 && slot <= MAX_ANTENNAS) {
-      snprintf(markup, sizeof(markup),
-	       "<span color='blue'>%s%s (relays = %012b)</span>",
-	       antenna_names[slot - 1],
-	       auto_mode ? "" : " [MAN]",
-	       relay);
-    } else {
-      snprintf(markup, sizeof(markup), "<span color='red'>Unknown</span>");
-    }
-    gtk_label_set_markup(GTK_LABEL(lbl_ant), markup);
-    break;
-  }
-    
-  case 0xD1: { // msgAntName: [Slot 1..12 (2 hex chars)][10B ASCII name (20 hex chars)]
-    unsigned int slot = 0;
-    if (sscanf(pkt->data, "%2x", &slot) == 1 && slot >= 1 && slot <= MAX_ANTENNAS) {
-      char name[11] = {0};
-      const char *hex_str = pkt->data + 2;
-      size_t hex_len = strlen(hex_str);
-      
-      for (int i = 0; i < 10 && (size_t)(i * 2 + 1) < hex_len; i++) {
-	unsigned int ch = 0;
-	if (sscanf(hex_str + (i * 2), "%2x", &ch) == 1 && ch >= 0x20 && ch <= 0x7E) {
-	  name[i] = (char)ch;
-	} else {
-	  name[i] = ' ';
-	}
-      }
-      g_strchomp(name); // Trim trailing spaces
-      if (name[0] != '\0') {
-	snprintf(antenna_names[slot - 1], sizeof(antenna_names[0]), "%s", name);
-      }
-    }
-    break;
-  }
-    
-  case 0x45: { // msgStackMatchStatus: Bitmask
-    unsigned int mask = 0;
-    if (sscanf(pkt->data, "%2x", &mask) == 1) {
-      tx_on = (mask & 0x80) ? 1 : 0; // Bit 7 = TxAct
-      char sm_text[64];
-      format_stack_match(mask, sm_text, sizeof(sm_text));
-      snprintf(markup, sizeof(markup),
-	       "<span color='%s'>%s (%s)</span>",
-	       tx_on ? "red" : "blue",
-	       sm_text,
-	       tx_on ? "TX" : "RX");
-      update_bog_buttons_sensitivity();
-    } else {
-      snprintf(markup, sizeof(markup), "<span color='red'>Parse error</span>");
-    }
-    gtk_label_set_markup(GTK_LABEL(lbl_sm), markup);
-    break;
-  }
-    
-  case 0x13: { // msgRadioBandAntStatus: [Radio][Band][TxMap][RxMap][FreqHi][FreqLo]
-    unsigned int radio = 0, band_code = 0, tx_map = 0, rx_map = 0, freq_khz = 0;
-    if (sscanf(pkt->data, "%2x%2x%2x%2x%4x",
-	       &radio, &band_code, &tx_map, &rx_map, &freq_khz) >= 2) {
-      band_data = decode_band_code(band_code);
-      if (freq_khz > 0) {
-	snprintf(markup, sizeof(markup),
-		 "<span color='blue'>%d m (%.3f MHz)</span>",
-		 band_data, freq_khz / 1000.0);
+
+  // 1. Update Band & Frequency from current radio state
+  int r = sl_state.current_radio;
+  if (r >= 1 && r <= SL_MAX_RADIOS) {
+    const SlRadioState *rad = &sl_state.radios[r];
+    band_data = decode_band_code(rad->radio_band);
+
+    if (band_data > 0) {
+      if (rad->freq_khz > 0) {
+        snprintf(markup, sizeof(markup),
+                 "<span color='blue'>%d m (%.3f MHz)</span>",
+                 band_data, rad->freq_khz / 1000.0);
       } else {
-	snprintf(markup, sizeof(markup), "<span color='blue'>%d m</span>", band_data);
+        snprintf(markup, sizeof(markup), "<span color='blue'>%d m</span>", band_data);
       }
       gtk_label_set_markup(GTK_LABEL(lbl_band), markup);
-      update_bog_buttons_sensitivity();
-      
-      if (!initial_bog_set && band_data >= 60) {
-	initial_bog_set = TRUE;
-	select_bog(0x06, "BOG NE (default)");
-      }
-      
-      if (last_band_data != 160 && band_data == 160) {
-	set_preamp_state(1);
-      } else if (last_band_data == 160 && band_data != 160) {
-	set_preamp_state(0);
-      }
-      last_band_data = band_data;
     }
-    break;
+
+    // 2. Update Active Antenna & Relays
+    int slot_idx = mask_to_slot_index(rad->ant_mask);
+    if (slot_idx >= 0 && slot_idx < SL_MAX_ANTENNAS) {
+      snprintf(markup, sizeof(markup),
+               "<span color='blue'>%s%s (relays = %016b)</span>",
+               sl_state.ant_labels[slot_idx],
+               rad->auto_mode ? "" : " [MAN]",
+               sl_state.relay_mask);
+    } else {
+      snprintf(markup, sizeof(markup),
+               "<span color='blue'>No antenna%s (relays = %016b)</span>",
+               rad->auto_mode ? "" : " [MAN]",
+               sl_state.relay_mask);
+    }
+    gtk_label_set_markup(GTK_LABEL(lbl_ant), markup);
   }
-    
-  case 0xA3:
-    printf("Antenna settings updated.\n");
+
+  // 3. Update StackMatch Status (PB-3 or PB-2)
+  uint8_t sm_mask = sl_state.pb3_status[sl_state.pb3_unit];
+  if (sm_mask == 0) {
+    sm_mask = sl_state.pb2_status[sl_state.pb2_unit];
+  }
+  if (sm_mask != 0) {
+    tx_on = (sm_mask & 0x80) ? 1 : 0; // Bit 7 = TxAct
+    char sm_text[64];
+    format_stack_match(sm_mask, sm_text, sizeof(sm_text));
+    snprintf(markup, sizeof(markup),
+             "<span color='%s'>%s (%s)</span>",
+             tx_on ? "red" : "blue",
+             sm_text,
+             tx_on ? "TX" : "RX");
+    gtk_label_set_markup(GTK_LABEL(lbl_sm), markup);
+  }
+
+  update_bog_buttons_sensitivity();
+
+  // Default BOG NE on startup once EEPROM table ($A2) is loaded and band >= 60m
+  if (!initial_bog_set && simple_table_loaded && band_data >= 60 && sl_state.link_status == SL_LINK_OK) {
+    initial_bog_set = TRUE;
+    if (bog_ne_already_configured()) {
+      printf("BOG NE (Slot 06) already active in BM-5 EEPROM.\n");
+    } else {
+      select_bog(0x06, "BOG NE (default)");
+    }
+  }
+
+  // Automatic 160m preamplifier switching
+  if (band_data > 0) {
+    if (last_band_data != 160 && band_data == 160) {
+      set_preamp_state(1);
+    } else if (last_band_data == 160 && band_data != 160) {
+      set_preamp_state(0);
+    }
+    last_band_data = band_data;
+  }
+}
+
+/* =========================================================================
+ * Protocol Callbacks
+ * ========================================================================= */
+
+static void on_sl_state_changed(void *user_data) {
+  (void)user_data;
+  refresh_ui_from_state();
+}
+
+static void on_sl_link_changed(SlLinkStatus status, void *user_data) {
+  (void)user_data;
+  switch (status) {
+  case SL_LINK_DISCONNECTED:
+    gtk_label_set_markup(GTK_LABEL(lbl_link), "<span color='red'>Disconnected</span>");
     break;
-    
-  default:
+  case SL_LINK_CONNECTING:
+    gtk_label_set_markup(GTK_LABEL(lbl_link), "Connecting...");
+    break;
+  case SL_LINK_OK:
+    gtk_label_set_markup(GTK_LABEL(lbl_link), "<span color='green'>Online</span>");
+    break;
+  case SL_LINK_TIMEOUT:
+    gtk_label_set_markup(GTK_LABEL(lbl_link), "<span color='red'>Offline (&gt;15s)</span>");
     break;
   }
 }
 
-// ShackLAN v13 Heartbeat: Send [LINK]\r every 2.25s and check 15s presence watchdog
-static gboolean on_heartbeat_tick(gpointer user_data) {
+static void on_sl_log(const char *msg, void *user_data) {
+  (void)user_data;
+  printf("[ShackLAN] %s\n", msg);
+}
+
+static void on_sl_packet(uint8_t src, uint8_t cmd, const uint8_t *payload, size_t len, void *user_data) {
+  (void)payload;
+  (void)len;
+  (void)user_data;
+
+  // Auto-adapt BM-5 unit offset if hardware is configured at a different offset
+  if ((src & 0xF8) == SL_BASE_BM5) {
+    uint8_t unit = src & 0x07;
+    if (sl_state.bm5_unit != unit) {
+      sl_state.bm5_unit = unit;
+      sl_query_bm5_info();
+    }
+  }
+
+  if (cmd == SL_MSG_SIMPLE_ANT_DATA || cmd == SL_MSG_SIMPLE_ANT_UPDATED) {
+    simple_table_loaded = TRUE;
+    refresh_ui_from_state();
+  } else if (cmd == SL_MSG_STACK_MATCH) {
+    refresh_ui_from_state();
+  }
+}
+
+/* =========================================================================
+ * GLib Event Loop Integration
+ * ========================================================================= */
+
+static gboolean on_protocol_tick(gpointer user_data) {
 
   (void)user_data;
 
-  send_bm5_raw("[LINK]\r");
-  gint64 elapsed_ms = (g_get_monotonic_time() - last_rx_time_us) / 1000;
-  if (last_rx_time_us > 0 && elapsed_ms > 15000) {
-    gtk_label_set_markup(GTK_LABEL(lbl_link), "Offline (>15s)");
-  }
+  sl_tick(50); // Advance protocol timers by 50 ms
   return G_SOURCE_CONTINUE;
 }
 
 static gboolean on_bm5_data_ready(gint fd, GIOCondition condition, gpointer user_data) {
 
   (void)user_data;
-  static char line_buf[512];
-  static size_t pos = 0;
 
   if (condition & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)) {
-    gtk_label_set_markup(GTK_LABEL(lbl_link), "Disconnected");
+    sl_disconnect();
+    bm5_io_watch_id = 0;
     return G_SOURCE_REMOVE;
   }
-  char rx_chunk[128];
+
+  uint8_t rx_chunk[128];
   ssize_t n = read(fd, rx_chunk, sizeof(rx_chunk));
   if (n < 0) {
     if (errno == EAGAIN || errno == EWOULDBLOCK) return G_SOURCE_CONTINUE;
     perror("BM5 read error");
+    sl_disconnect();
+    bm5_io_watch_id = 0;
     return G_SOURCE_REMOVE;
   }
-  for (ssize_t i = 0; i < n; i++) {
-    char c = rx_chunk[i];
-    if (pos == 0 && (c == '\r' || c == '\n')) continue;
-    if (c == '\r') {
-      line_buf[pos] = '\0';
-      last_rx_time_us = g_get_monotonic_time();
-      gtk_label_set_markup(GTK_LABEL(lbl_link), "Online");
-      if (strcmp(line_buf, "[LINKOK]") != 0) {
-	struct packet pkt;
-	if (parse_packet(line_buf, &pkt) == 0) {
-	  process_packet(&pkt);
-	}
-      }
-      pos = 0;
-    } else if (pos < sizeof(line_buf) - 1) {
-      line_buf[pos++] = c;
-    } else {
-      pos = 0;
-    }
+  if (n > 0) {
+    sl_feed_rx(rx_chunk, (size_t)n);
   }
   return G_SOURCE_CONTINUE;
+}
+
+static void seed_fallback_labels(void) {
+
+  if (labels_seeded) return;
+  labels_seeded = TRUE;
+  const char *defaults[SL_MAX_ANTENNAS] = {
+    "6m beam", "WARC beam", "20-15-10 stack", "40m beam",
+    "No antenna", "BOG NE", "BOG SW", "BOG NW",
+    "BOG SE", "No antenna", "No antenna", "No antenna"
+  };
+  for (int i = 0; i < SL_MAX_ANTENNAS; i++) {
+    snprintf(sl_state.ant_labels[i], sizeof(sl_state.ant_labels[i]), "%s", defaults[i]);
+  }
 }
 
 static void on_activate(GtkApplication *app, gpointer user_data) {
 
   (void)user_data;
+  GtkWindow *existing = gtk_application_get_active_window(app);
 
+  if (existing != NULL) {
+    gtk_window_present(existing);
+    return;
+  }
   GtkWidget *window = gtk_application_window_new(app);
   gtk_window_set_title(GTK_WINDOW(window), "Antenna Status");
   gtk_window_set_default_size(GTK_WINDOW(window), 350, 160);
@@ -379,6 +399,7 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     g_signal_connect(btn_bog[i], "clicked", bog_cbs[i], NULL);
     gtk_box_append(GTK_BOX(hbox_bog), btn_bog[i]);
   }
+  update_bog_buttons_sensitivity();
   gtk_box_append(GTK_BOX(vbox), hbox_bog);
   GtkWidget *hbox_pre = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
   GtkWidget *pre_title = gtk_label_new("160 m preamplifier:");
@@ -391,29 +412,37 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
   gtk_box_append(GTK_BOX(vbox), hbox_pre);
   gtk_window_set_child(GTK_WINDOW(window), vbox);
   set_preamp_state(0);
-  fd_bm5 = open(DEVICE_BM5, O_RDWR | O_NOCTTY | O_NONBLOCK);
-  if (fd_bm5 < 0) {
+  // Initialize ShackLAN protocol engine
+  SlCallbacks cbs = {
+    .on_state_changed = on_sl_state_changed,
+    .on_link_changed  = on_sl_link_changed,
+    .on_log           = on_sl_log,
+    .on_packet        = on_sl_packet
+  };
+  sl_init(&cbs, NULL);
+  seed_fallback_labels();
+  int fd = sl_connect(DEVICE_BM5, false); // 57600 bps
+  if (fd < 0) {
     perror("Can't open BM5 device");
     exit(EXIT_FAILURE);
   }
-  setup_tty(fd_bm5, B57600);
-  g_unix_fd_add(fd_bm5, G_IO_IN | G_IO_ERR | G_IO_HUP, on_bm5_data_ready, NULL);
-  g_timeout_add(2250, on_heartbeat_tick, NULL); // 2.25s ShackLAN heartbeat
-  // Query BM5 antenna names ($4D) on startup
-  char init_query[32];
-  snprintf(init_query, sizeof(init_query), "[R%02XT4DH00]\r", bm5_unit_addr);
-  send_bm5_raw(init_query);
+  bm5_io_watch_id = g_unix_fd_add(fd, G_IO_IN | G_IO_ERR | G_IO_HUP, on_bm5_data_ready, NULL);
+  g_timeout_add(50, on_protocol_tick, NULL); // 50ms tick drives heartbeat, retries & staggered queries
   gtk_window_present(GTK_WINDOW(window));
 }
 
 int main(int argc, char *argv[]) {
 
-  GtkApplication *app = gtk_application_new("org.hamradio.bandmaster5", G_APPLICATION_DEFAULT_FLAGS);
+  GtkApplication *app = gtk_application_new("net.aa6kj.ant", G_APPLICATION_DEFAULT_FLAGS);
 
   g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
   int status = g_application_run(G_APPLICATION(app), argc, argv);
-  if (fd_bm5 >= 0) close(fd_bm5);
+  if (bm5_io_watch_id > 0) {
+    g_source_remove(bm5_io_watch_id);
+  }
+  sl_disconnect();
   if (fd_relay >= 0) close(fd_relay);
   g_object_unref(app);
   return status;
 }
+
